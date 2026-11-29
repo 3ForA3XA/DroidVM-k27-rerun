@@ -116,11 +116,78 @@ def adt_bounds(f, anchor, need_tags):
             return None
     return r, end
 
+def parse_props(f, start, path='', out=None):
+    """完整解析树,把每个属性的 (路径,属性名,值起始,值长) 记入 out"""
+    if out is None:
+        out = []
+    nprops, nchld = struct.unpack('<II', rd(f, start, 8))
+    off = start + 8
+    nm = None
+    entries = []
+    for _ in range(nprops):
+        name, val, off = prop_at(f, off)
+        if nm is None:
+            nm = val.rstrip(b'\x00').decode(errors='replace')
+        vstart = off - ((len(val) + 3) & ~3)
+        entries.append((path + '/' + nm, name.decode(errors='replace'), vstart, len(val)))
+    out.extend(entries)
+    for _ in range(nchld):
+        # 子节点:子节点的 name 在它自己的第一个属性里,先探一个头
+        cname_guess = '?'
+        head = rd(f, off, 8)
+        try:
+            cn = struct.unpack('<II', head)
+            poff = off + 8
+            for _ in range(min(cn[0], 64)):
+                pn, pv, poff2 = prop_at(f, poff)
+                if pn == b'name':
+                    cname_guess = pv.rstrip(b'\x00').decode(errors='replace')
+                    break
+                poff = poff2
+        except Exception:
+            pass
+        parse_props(f, off, path + '/' + cname_guess, out)
+        # 继续推进到子节点结束:重新解析该子树以获得结束偏移
+        end = parse_tree_end(f, off)
+        off = end
+    return out
+
+def parse_tree_end(f, start):
+    nprops, nchld = struct.unpack('<II', rd(f, start, 8))
+    off = start + 8
+    for _ in range(nprops):
+        _, _, off = prop_at(f, off)
+    for _ in range(nchld):
+        off = parse_tree_end(f, off)
+    return off
+
+def locate(f, tstart, hits):
+    """在树内查找每个 hit 所在的 节点/属性"""
+    out = []
+    props = parse_props(f, tstart)
+    for o in hits:
+        found = None
+        for ppath, pname, vstart, vlen in props:
+            if vstart <= o < vstart + vlen:
+                found = (ppath, pname, vstart, vlen)
+                break
+        if found:
+            ppath, pname, vstart, vlen = found
+            print('   0x%x 位于节点 %s 的属性 %r (值 0x%x 起,长 %d)' % (o, ppath, pname, vstart, vlen))
+            ctx = rd(f, max(0, o - 24), 64)
+            print('   上下文: ' + ctx.hex(' '))
+            out.append((o, ppath, pname))
+        else:
+            print('   0x%x 不在任何属性值范围内' % o)
+    return out
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('image')
     ap.add_argument('--apply', action='store_true')
     ap.add_argument('--restore', metavar='BACKUP_JSON')
+    ap.add_argument('--skip', action='append', type=lambda v: int(v, 0), default=[],
+                    metavar='OFFSET', help='豁免某处人工确认过的引用(可多次)')
     args = ap.parse_args()
 
     with open(args.image, 'r+b') as f:
@@ -175,11 +242,13 @@ def main():
         for old in NEW_EXPECT:
             raw = [o for o in find_all(f, struct.pack('<Q', old))
                    if tstart <= o < tend
-                   and o not in {p['offset'] for p in patches if p['old'] == old}]
+                   and o not in {p['offset'] for p in patches if p['old'] == old}
+                   and o not in args.skip]
             if raw:
-                print('!! 警告: 旧地址 %#x 在 ADT 内的 reg 之外还有 %d 处出现: %s'
-                      % (old, len(raw), [hex(o) for o in raw][:10]))
-                print('!! 需要人工判断。中止(未做任何修改)。')
+                print('!! 警告: 旧地址 %#x 在 ADT 内的 reg 之外还有 %d 处出现:' % (old, len(raw)))
+                locate(f, tstart, raw)
+                print('!! 若上面显示它只是普通数据块里的内容(非 reg),可加 --skip 0x%x 放行;' % raw[0])
+                print('!! 若它本身也是窗口地址引用,需要人工判断。中止(未做任何修改)。')
                 sys.exit(1)
 
         if not args.apply:
