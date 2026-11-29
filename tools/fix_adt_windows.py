@@ -68,6 +68,54 @@ def find_reg_offset(f, coff):
         off = noff
     return None
 
+def parse_tree(f, start, limit):
+    """从 start 解析一棵 ADT 节点树,返回 (end, 所有compatible值列表) 或 None"""
+    try:
+        nprops, nchld = struct.unpack('<II', rd(f, start, 8))
+        if not (1 <= nprops <= 64 and 0 <= nchld <= 64):
+            return None
+        off = start + 8
+        comps = []
+        for i in range(nprops):
+            name, val, off = prop_at(f, off)
+            if len(val) > 1 << 20:
+                return None
+            if i == 0 and name != b'name':
+                return None
+            if name == b'compatible':
+                comps.append(val)
+        for _ in range(nchld):
+            r = parse_tree(f, off, limit)
+            if r is None:
+                return None
+            off, sub = r
+            comps += sub
+        if off > limit:
+            return None
+        return off, comps
+    except Exception:
+        return None
+
+def adt_bounds(f, anchor, need_tags):
+    """从 anchor(compatible命中点)向前找最外层的 ADT 树根,返回 (树起始, 树结束) 或 None"""
+    lo = max(0, anchor - 0x40000)
+    best = None
+    for r in range(anchor, lo, -1):
+        # 快速预筛:节点头第一个属性必须是 'name'
+        if rd(f, r + 8, 4) != b'name':
+            continue
+        res = parse_tree(f, r, anchor + 0x40000)
+        if res and res[0] > anchor:
+            best = (r, res[0], res[1])  # 持续向下找,保留最外层(最小 r)
+    if not best:
+        return None
+    r, end, comps = best
+    # 校验这棵树确实包含全部目标 compatible
+    for tag in need_tags:
+        if not any(c.startswith(tag) for c in comps):
+            return None
+    return r, end
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('image')
@@ -116,13 +164,22 @@ def main():
             print('!! 校验未通过,中止(未做任何修改)。把上面的输出发给助手。')
             sys.exit(1)
 
-        # 3. 全文件扫一遍旧地址 u64,防止漏改别的引用
+        # 3. 解析 ADT 树边界,只在树内部扫旧地址 u64,防止漏改别的引用
+        #    (boot.img 里还有内核等大二进制,8 字节模式会随机撞车,全文件扫全是误报)
+        bounds = adt_bounds(f, min(min(hits[t]) for t in TARGETS), tuple(TARGETS))
+        if not bounds:
+            print('!! 无法定位 ADT 树边界,中止(未做任何修改)。')
+            sys.exit(1)
+        tstart, tend = bounds
+        print('ADT 树范围: 0x%x ~ 0x%x (%d bytes)' % (tstart, tend, tend - tstart))
         for old in NEW_EXPECT:
             raw = [o for o in find_all(f, struct.pack('<Q', old))
-                   if o not in {p['offset'] for p in patches if p['old'] == old}]
+                   if tstart <= o < tend
+                   and o not in {p['offset'] for p in patches if p['old'] == old}]
             if raw:
-                print('!! 警告: 旧地址 %#x 在 reg 之外还有 %d 处出现: %s' % (old, len(raw), [hex(o) for o in raw]))
-                print('!! 若这是其他节点的引用,需要人工判断。中止(未做任何修改)。')
+                print('!! 警告: 旧地址 %#x 在 ADT 内的 reg 之外还有 %d 处出现: %s'
+                      % (old, len(raw), [hex(o) for o in raw][:10]))
+                print('!! 需要人工判断。中止(未做任何修改)。')
                 sys.exit(1)
 
         if not args.apply:
